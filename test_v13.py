@@ -1,5 +1,7 @@
 # -*- coding: utf-8 -*-
-"""v1.3 测试：可拖动分隔线 + 扫码枪回车武装/800ms 兜底/自动回焦点 + 语音中文检测（xvfb 下跑）。"""
+"""v1.3 测试：可拖动分隔线 + 扫码枪回车武装/800ms 兜底/自动回焦点 + 语音预录音
+（xvfb 下跑）。注：v1.4 起语音改为预录音，System.Speech / PowerShell 语音代码
+已全部删除，本文件的语音断言已按 v1.4 更新。"""
 import os
 import sys
 import tempfile
@@ -15,7 +17,8 @@ mb.showinfo = lambda *a, **k: None
 mb.showerror = lambda *a, **k: None
 
 import labelscanner
-from labelscanner import App, load_config, speak_text, VOICE_NO_ZH_MSG
+from labelscanner import App, load_config, voice_sound_path, play_sound_file
+import wave
 
 # 1) 默认配置：新增 preview_height
 cfg = load_config()
@@ -114,35 +117,24 @@ app.update()
 assert app.focus_get() == app.et_compare, "拍照后焦点应在对比文本框"
 print("拍照后自动回焦点 OK")
 
-# 6) 语音：没中文语音时不再静默，返回明确错误
-labelscanner._zh_voice_cache = None
-voices, err = labelscanner.get_installed_voices()
-assert voices == [] and err, f"非 Windows 应返回空列表 + 错误：{voices} {err}"
-ok, err2 = speak_text("包含")
-assert ok is False and err2, f"非 Windows 播报应返回 (False, 错误)：{ok} {err2}"
-print("语音非 Windows 返回明确错误 OK")
-
-# 带中文语音名时，PowerShell 命令应明确 SelectVoice
-cmd = labelscanner._powershell_speak_command("包含", "Microsoft Huihui Desktop")
-import base64
-decoded = base64.b64decode(cmd[-1]).decode("utf-16-le")
-assert "SelectVoice('Microsoft Huihui Desktop')" in decoded, decoded
-assert "包含" in decoded
-print("播报命令明确选中文语音 OK")
-
-# 没中文语音的报错：状态栏提示，只弹窗一次
-shown = []
-mb.showinfo = lambda *a, **k: shown.append(a)
-app._voice_no_zh_warned = False
-app._on_voice_error(VOICE_NO_ZH_MSG)
-assert "未安装中文语音" in app.status.cget("text"), app.status.cget("text")
-assert len(shown) == 1, f"第一次应弹窗一次：{shown}"
-app._on_voice_error(VOICE_NO_ZH_MSG)
-assert len(shown) == 1, "第二次不应再弹窗"
-print("语音无中文时状态栏提示 + 只弹窗一次 OK")
+# 6) 语音：v1.4 起 System.Speech / PowerShell 语音代码已全部删除，
+#    播报改为预录音文件；非 Windows 下 play_sound_file 返回 False
+for name in ("speak_text", "speak_text_async", "get_installed_voices",
+             "VOICE_NO_ZH_MSG", "_powershell_speak_command",
+             "_powershell_list_voices_command", "_get_zh_voice_name"):
+    assert not hasattr(labelscanner, name), f"v1.4 起不应再有 {name}"
+assert not hasattr(app, "_on_voice_error"), "v1.4 起不应再有 _on_voice_error"
+assert not hasattr(app, "_voice_no_zh_warned"), "v1.4 起不应再有 _voice_no_zh_warned"
+assert play_sound_file(voice_sound_path(True)) is False, "非 Windows 不应播报"
+for matched, word in ((True, "correct"), (False, "incorrect")):
+    p = voice_sound_path(matched)
+    assert os.path.exists(p), f"预录音缺失：{p}"
+    w = wave.open(p)
+    assert w.getnframes() > 0 and w.getframerate() == 16000, w.getparams()
+print("语音预录音 OK：旧语音代码已删，非 Windows 不播报，两个 WAV 存在")
 mb.showinfo = lambda *a, **k: None
 
-# 7) 设置页有“检测语音”按钮，点它不报错（非 Windows 下弹窗提示检测失败）
+# 7) 设置页只有语音开关，没有“检测语音” / “试听”按钮
 app._open_settings()
 app.update_idletasks()
 app.update()
@@ -150,12 +142,11 @@ settings = [w for w in app.winfo_children()
             if w.__class__.__name__ == "SettingsWindow"]
 assert settings, "设置窗口没打开"
 win = settings[0]
-win._detect_voices()
-import time as _t
-_t.sleep(0.5)
-app.update_idletasks()
-app.update()
-print("设置页“检测语音”按钮 OK")
+assert hasattr(win, "var_voice"), "设置页应有语音开关"
+assert not hasattr(win, "et_voice_match"), "设置页不应再有播报文本输入框"
+assert not hasattr(win, "_detect_voices"), "设置页不应再有检测语音"
+assert not hasattr(win, "_speak_test"), "设置页不应再有试听"
+print("设置页语音只有开关 OK")
 
 app.destroy()
 print("全部 v1.3 测试通过")
