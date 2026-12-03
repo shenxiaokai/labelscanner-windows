@@ -8,15 +8,21 @@ LabelScanner Windows 版 v1.0
   4) 字段解析可配置：规则存在本地 JSON，设置页可改（增/删/改/启用/测试）
   5) 对比文本：主界面输入一条，三个勾选（区分大小写 / 忽略空格和横杠 /
      仅比对解析字段），每次识别完先出 ✅/❌ 结论条
+  6) 扫码枪自动清空（1.2版）：出结论后再扫，下一枪的第一个字符会先清空
+     旧对比文本再输入，扫码枪连扫不用手动删
+  7) 语音播报（1.2版）：出 [包含] / [不包含] 时用 Windows 自带语音播报，
+     开关和播报内容可在主界面 / 设置页改，默认关闭
 
 技术栈：Tkinter + OpenCV（摄像头）+ RapidOCR（中英文 OCR）+ zxing-cpp（条码）
 打包：PyInstaller 单文件 .exe，双击即用，无需安装 Python。
 """
 
+import base64
 import json
 import os
 import queue
 import re
+import subprocess
 import sys
 import threading
 import time
@@ -28,7 +34,7 @@ import numpy as np
 from PIL import Image, ImageTk
 
 APP_NAME = "LabelScanner"
-VERSION = "1.1"
+VERSION = "1.2"
 
 
 # ---------------- 配置：存在用户目录，重启软件还在 ----------------
@@ -66,6 +72,10 @@ def load_config():
         "ignore_space_hyphen": True,
         "only_parsed": False,
         "rotate_180": False,
+        "scanner_auto_clear": True,
+        "voice_enabled": False,
+        "voice_match_text": "包含",
+        "voice_mismatch_text": "不包含",
         "camera_index": 0,
         "logging_enabled": True,
         "retention_days": 90,
@@ -185,6 +195,46 @@ def maybe_rotate_180(bgr, cfg):
     if cfg.get("rotate_180", False):
         return cv2.rotate(bgr, cv2.ROTATE_180)
     return bgr
+
+
+# ---------------- 语音播报：Windows 自带 System.Speech，无新增依赖 ----------------
+
+def _powershell_speak_command(text):
+    """把要说的话包成 PowerShell 脚本（Base64 / UTF-16LE 编码），
+    避免引号、中文等特殊字符在命令行里被拆开。"""
+    script = (
+        "Add-Type -AssemblyName System.Speech; "
+        "$s = New-Object System.Speech.Synthesis.SpeechSynthesizer; "
+        "try { $s.Speak('" + text.replace("'", "''") + "') } "
+        "finally { $s.Dispose() }"
+    )
+    encoded = base64.b64encode(script.encode("utf-16-le")).decode("ascii")
+    return ["powershell", "-NoProfile", "-NonInteractive",
+            "-ExecutionPolicy", "Bypass", "-EncodedCommand", encoded]
+
+
+def speak_text(text):
+    """用 Windows 自带语音说一句话。失败时静默（没装中文语音 /
+    语音不可用都不弹窗、不影响识别）。非 Windows 下什么都不做。
+    说话本身在调用方开的后台线程里跑，不会卡界面。"""
+    if sys.platform != "win32":
+        return
+    text = (text or "").strip()
+    if not text:
+        return
+    try:
+        kwargs = {"stdout": subprocess.DEVNULL,
+                  "stderr": subprocess.DEVNULL, "timeout": 30}
+        if hasattr(subprocess, "CREATE_NO_WINDOW"):
+            kwargs["creationflags"] = subprocess.CREATE_NO_WINDOW
+        subprocess.run(_powershell_speak_command(text), **kwargs)
+    except Exception:
+        pass
+
+
+def speak_text_async(text):
+    threading.Thread(target=speak_text, args=(text,), daemon=True).start()
+
 
 
 # ---------------- 日志记录：每天一个 CSV + 每条一张图 ----------------
@@ -323,6 +373,11 @@ class App(tk.Tk):
         self.closing = False
         self.log_store = LogStore(config_dir())
         self.last_log_signature = None
+        # 扫码枪自动清空：出结论后，等下一枪的第一个字符再清空旧文本
+        self.awaiting_new_scan = False
+        # 语音播报防刷屏：只在结论变化时说一次
+        self.last_spoken_verdict = None
+        self._prev_compare_text = None
         try:
             self.log_store.cleanup(int(self.cfg.get("retention_days", 90)))
         except Exception:
@@ -348,6 +403,7 @@ class App(tk.Tk):
         ttk.Label(cmp, text="对比文本：").pack(side=tk.LEFT)
         self.et_compare = ttk.Entry(cmp)
         self.et_compare.pack(side=tk.LEFT, fill=tk.X, expand=True, padx=(0, 6))
+        self.et_compare.bind("<KeyPress>", self._on_compare_keypress)
         self.et_compare.bind("<KeyRelease>", self._on_compare_changed)
         ttk.Button(cmp, text="清除", command=self._clear_compare).pack(side=tk.LEFT)
 
@@ -363,6 +419,15 @@ class App(tk.Tk):
                           ("画面旋转180°", self.var_rotate)):
             ttk.Checkbutton(checks, text=text, variable=var,
                             command=self._on_compare_changed).pack(side=tk.LEFT, padx=(0, 12))
+
+        checks2 = ttk.Frame(top)
+        checks2.pack(fill=tk.X, pady=(2, 0))
+        self.var_scanner = tk.BooleanVar()
+        self.var_voice = tk.BooleanVar()
+        ttk.Checkbutton(checks2, text="扫码枪自动清空", variable=self.var_scanner,
+                        command=self._on_compare_changed).pack(side=tk.LEFT, padx=(0, 12))
+        ttk.Checkbutton(checks2, text="语音播报", variable=self.var_voice,
+                        command=self._on_compare_changed).pack(side=tk.LEFT, padx=(0, 12))
 
         self.verdict = tk.Label(top, text="", font=("", 13, "bold"), pady=6)
         self.verdict.pack(fill=tk.X, pady=(4, 0))
@@ -397,18 +462,52 @@ class App(tk.Tk):
         self.var_ignore.set(bool(self.cfg.get("ignore_space_hyphen", True)))
         self.var_only.set(bool(self.cfg.get("only_parsed", False)))
         self.var_rotate.set(bool(self.cfg.get("rotate_180", False)))
+        self.var_scanner.set(bool(self.cfg.get("scanner_auto_clear", True)))
+        self.var_voice.set(bool(self.cfg.get("voice_enabled", False)))
+        self._prev_compare_text = self.et_compare.get()
+
+    def _on_compare_keypress(self, event):
+        """扫码枪自动清空：出结论后，下一枪的第一个字符先清空旧文本
+        再正常输入。Enter 是扫码枪的结束符，不触发清空（结论要留着）；
+        方向键、Shift/Ctrl 等不输入的键也不触发。"""
+        if not self.awaiting_new_scan:
+            return
+        if not self.cfg.get("scanner_auto_clear", True):
+            return
+        if event.keysym in ("Return", "KP_Enter", "Tab", "ISO_Left_Tab"):
+            return
+        if event.state & 0x4:  # Ctrl 按住：复制/粘贴等快捷键，不清空
+            return
+        is_text_key = bool(event.char and event.char.isprintable())
+        is_delete_key = event.keysym in ("BackSpace", "Delete")
+        if not (is_text_key or is_delete_key):
+            return
+        self.et_compare.delete(0, tk.END)
+        self.verdict.config(text="", background=self.cget("background"))
+        self.awaiting_new_scan = False
+        self.last_spoken_verdict = None
+        self._on_compare_changed()
 
     def _on_compare_changed(self, *args):
-        self.cfg["compare_text"] = self.et_compare.get()
+        current = self.et_compare.get()
+        if self._prev_compare_text is not None and current != self._prev_compare_text:
+            # 对比文本变了：上一次的播报结论失效，下次出新结论再播
+            self.last_spoken_verdict = None
+        self._prev_compare_text = current
+        self.cfg["compare_text"] = current
         self.cfg["case_sensitive"] = self.var_case.get()
         self.cfg["ignore_space_hyphen"] = self.var_ignore.get()
         self.cfg["only_parsed"] = self.var_only.get()
         self.cfg["rotate_180"] = self.var_rotate.get()
+        self.cfg["scanner_auto_clear"] = self.var_scanner.get()
+        self.cfg["voice_enabled"] = self.var_voice.get()
         save_config(self.cfg)
 
     def _clear_compare(self):
         self.et_compare.delete(0, tk.END)
         self.verdict.config(text="", background=self.cget("background"))
+        self.awaiting_new_scan = False
+        self.last_spoken_verdict = None
         self._on_compare_changed()
 
     def _set_status(self, text):
@@ -516,6 +615,7 @@ class App(tk.Tk):
                 return
         self.live_on = False
         self.btn_live.config(text="开始实时识别")
+        self.last_spoken_verdict = None
         self._run_ocr_async(frame.copy(), "拍照识别")
 
     def _open_image(self):
@@ -531,6 +631,7 @@ class App(tk.Tk):
         img = maybe_rotate_180(img, self.cfg)
         self.live_on = False
         self.btn_live.config(text="开始实时识别")
+        self.last_spoken_verdict = None
         self._run_ocr_async(img, "打开图片")
 
     def _run_ocr_async(self, bgr, source):
@@ -587,8 +688,11 @@ class App(tk.Tk):
                      parsed_dict=None, codes=None, image_bytes=b"", source=""):
         target = self.cfg.get("compare_text", "").strip()
         verdict = ""
+        matched = False
         if not target:
             self.verdict.config(text="", background=self.cget("background"))
+            self.awaiting_new_scan = False
+            self.last_spoken_verdict = None
         else:
             haystack = parsed if self.cfg.get("only_parsed", False) else full_text
             matched = self._contains_compare(haystack, target)
@@ -596,9 +700,24 @@ class App(tk.Tk):
             self.verdict.config(
                 text=verdict,
                 background="#C8E6C9" if matched else "#FFCDD2")
+            # 出结论后等下一枪：下一枪第一个字符先清空旧对比文本
+            self.awaiting_new_scan = True
+            self._maybe_speak(matched, verdict)
         self._set_result(display)
         self._maybe_log(source, full_text, parsed_dict or {}, codes or [],
                         image_bytes, target, verdict)
+
+    def _maybe_speak(self, matched, verdict):
+        """出结论时播报：默认关闭；实时识别里结论每 700ms 可能重复，
+        只有结论变了才说一次，避免不停重复播报。"""
+        if not self.cfg.get("voice_enabled", False):
+            return
+        if verdict == self.last_spoken_verdict:
+            return
+        self.last_spoken_verdict = verdict
+        text = (self.cfg.get("voice_match_text", "包含") if matched
+                else self.cfg.get("voice_mismatch_text", "不包含"))
+        speak_text_async(text)
 
     def _maybe_log(self, source, full_text, parsed_dict, codes,
                    image_bytes, compare_text, verdict):
@@ -637,6 +756,8 @@ class App(tk.Tk):
 
     def _on_rules_saved(self):
         save_config(self.cfg)
+        # 设置页里改了语音开关/播报内容后，把主界面的语音勾选同步回来
+        self.var_voice.set(bool(self.cfg.get("voice_enabled", False)))
         self._set_status("解析规则已保存")
 
     def _on_close(self):
@@ -653,7 +774,7 @@ class SettingsWindow(tk.Toplevel):
     def __init__(self, parent, cfg, on_saved=None):
         super().__init__(parent)
         self.title("设置解析字段")
-        self.geometry("720x560")
+        self.geometry("720x640")
         self.cfg = cfg
         self.on_saved = on_saved
         self.rows = []
@@ -708,6 +829,33 @@ class SettingsWindow(tk.Toplevel):
         ttk.Label(log_box, text="天（0 = 永久保留）").pack(side=tk.LEFT)
         ttk.Button(log_box, text="打开日志文件夹",
                    command=self._open_logs_folder).pack(side=tk.RIGHT, padx=6)
+
+        # 语音播报设置
+        voice_box = ttk.LabelFrame(self, text="语音播报（Windows 自带语音，无需联网）")
+        voice_box.pack(fill=tk.X, padx=10, pady=(0, 8))
+        self.var_voice = tk.BooleanVar(
+            value=bool(self.cfg.get("voice_enabled", False)))
+        ttk.Checkbutton(voice_box, text="启用语音播报",
+                        variable=self.var_voice).pack(side=tk.LEFT, padx=6, pady=6)
+        ttk.Label(voice_box, text="包含时说：").pack(side=tk.LEFT, padx=(8, 0))
+        self.et_voice_match = ttk.Entry(voice_box, width=12)
+        self.et_voice_match.insert(0, str(self.cfg.get("voice_match_text", "包含")))
+        self.et_voice_match.pack(side=tk.LEFT)
+        ttk.Label(voice_box, text="不包含时说：").pack(side=tk.LEFT, padx=(8, 0))
+        self.et_voice_mismatch = ttk.Entry(voice_box, width=12)
+        self.et_voice_mismatch.insert(
+            0, str(self.cfg.get("voice_mismatch_text", "不包含")))
+        self.et_voice_mismatch.pack(side=tk.LEFT)
+        ttk.Button(voice_box, text="试听包含",
+                   command=lambda: speak_text_async(
+                       self.et_voice_match.get().strip() or "包含")).pack(
+                           side=tk.LEFT, padx=(8, 2))
+        ttk.Button(voice_box, text="试听不包含",
+                   command=lambda: speak_text_async(
+                       self.et_voice_mismatch.get().strip() or "不包含")).pack(
+                           side=tk.LEFT, padx=2)
+        ttk.Label(voice_box, text="试听不用先勾选启用；电脑没中文语音时不发声也不报错。").pack(
+            side=tk.LEFT, padx=6)
 
         # 测试区
         test_box = ttk.LabelFrame(self, text="测试：贴一段识别文字，点测试看解析结果")
@@ -795,6 +943,10 @@ class SettingsWindow(tk.Toplevel):
         self.cfg["rules"] = rules
         self.cfg["logging_enabled"] = self.var_logging.get()
         self.cfg["retention_days"] = retention
+        self.cfg["voice_enabled"] = self.var_voice.get()
+        self.cfg["voice_match_text"] = self.et_voice_match.get().strip() or "包含"
+        self.cfg["voice_mismatch_text"] = (
+            self.et_voice_mismatch.get().strip() or "不包含")
         save_config(self.cfg)
         try:
             self.master.log_store.cleanup(retention)
@@ -826,7 +978,7 @@ class HistoryWindow(tk.Toplevel):
     def __init__(self, parent, log_store):
         super().__init__(parent)
         self.title("历史记录")
-        self.geometry("920x600")
+        self.geometry("1040x600")
         self.log_store = log_store
         self.rows = []
         self.transient(parent)
@@ -844,9 +996,9 @@ class HistoryWindow(tk.Toplevel):
         ttk.Button(bar, text="查询", command=self._query).pack(side=tk.LEFT)
         ttk.Button(bar, text="导出当前结果", command=self._export).pack(side=tk.LEFT, padx=6)
 
-        cols = ("序号", "时间", "来源", "批号", "序列号", "结论", "图片")
+        cols = ("序号", "时间", "来源", "批号", "序列号", "对比文本", "结论", "图片")
         self.tree = ttk.Treeview(self, columns=cols, show="headings", height=22)
-        for c, w in zip(cols, (50, 150, 70, 130, 160, 120, 130)):
+        for c, w in zip(cols, (50, 150, 70, 130, 160, 130, 120, 130)):
             self.tree.heading(c, text=c)
             self.tree.column(c, width=w)
         self.tree.pack(fill=tk.BOTH, expand=True, padx=10, pady=4)
@@ -872,7 +1024,7 @@ class HistoryWindow(tk.Toplevel):
             self.tree.insert("", tk.END, values=(
                 r.get("序号", ""), r.get("时间", ""), r.get("来源", ""),
                 r.get("Lot No.", ""), r.get("Serial No.", ""),
-                r.get("结论", ""), r.get("图片文件", "")))
+                r.get("对比文本", ""), r.get("结论", ""), r.get("图片文件", "")))
 
     def _export(self):
         if not self.rows:
