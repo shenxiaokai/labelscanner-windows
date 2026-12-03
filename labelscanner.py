@@ -8,10 +8,13 @@ LabelScanner Windows 版 v1.0
   4) 字段解析可配置：规则存在本地 JSON，设置页可改（增/删/改/启用/测试）
   5) 对比文本：主界面输入一条，三个勾选（区分大小写 / 忽略空格和横杠 /
      仅比对解析字段），每次识别完先出 ✅/❌ 结论条
-  6) 扫码枪自动清空（1.2版）：出结论后再扫，下一枪的第一个字符会先清空
-     旧对比文本再输入，扫码枪连扫不用手动删
-  7) 语音播报（1.2版）：出 [包含] / [不包含] 时用 Windows 自带语音播报，
-     开关和播报内容可在主界面 / 设置页改，默认关闭
+  8) 可拖动分隔线（1.3版）：预览区和下方区域之间一条可拖动的分隔线，
+     拖动调大小，位置保存在 config.json，重启还在
+  9) 扫码枪自动清空（1.3版修）：扫完一枪（回车结束）即武装，下一枪首字符
+     先清空；没回车后缀的枪用 800ms 间隔兜底；点拍照/实时后光标自动回
+     对比文本框
+  10) 语音播报（1.3版修）：播报前检测中文语音，明确选 zh-CN 语音读；
+      没装中文语音时不再静默，在状态栏提示并弹窗一次，设置页可“检测语音”
 
 技术栈：Tkinter + OpenCV（摄像头）+ RapidOCR（中英文 OCR）+ zxing-cpp（条码）
 打包：PyInstaller 单文件 .exe，双击即用，无需安装 Python。
@@ -34,7 +37,7 @@ import numpy as np
 from PIL import Image, ImageTk
 
 APP_NAME = "LabelScanner"
-VERSION = "1.2"
+VERSION = "1.3"
 
 
 # ---------------- 配置：存在用户目录，重启软件还在 ----------------
@@ -77,6 +80,7 @@ def load_config():
         "voice_match_text": "包含",
         "voice_mismatch_text": "不包含",
         "camera_index": 0,
+        "preview_height": 320,
         "logging_enabled": True,
         "retention_days": 90,
     }
@@ -199,41 +203,123 @@ def maybe_rotate_180(bgr, cfg):
 
 # ---------------- 语音播报：Windows 自带 System.Speech，无新增依赖 ----------------
 
-def _powershell_speak_command(text):
-    """把要说的话包成 PowerShell 脚本（Base64 / UTF-16LE 编码），
-    避免引号、中文等特殊字符在命令行里被拆开。"""
+VOICE_NO_ZH_MSG = ("未安装中文语音：电脑上只有英文语音，请到 设置 → 时间和语言 → "
+                    "语言和区域 → 中文 → 语言选项 → 语音 下载中文语音包后再试听")
+
+_zh_voice_cache = None  # None=未检测；""=已检测，无中文语音；否则为中文语音名
+
+
+def _powershell_list_voices_command():
     script = (
         "Add-Type -AssemblyName System.Speech; "
         "$s = New-Object System.Speech.Synthesis.SpeechSynthesizer; "
-        "try { $s.Speak('" + text.replace("'", "''") + "') } "
-        "finally { $s.Dispose() }"
+        "$s.GetInstalledVoices() | ForEach-Object { "
+        "$_.VoiceInfo.Name + ' | ' + $_.VoiceInfo.Culture }"
     )
     encoded = base64.b64encode(script.encode("utf-16-le")).decode("ascii")
     return ["powershell", "-NoProfile", "-NonInteractive",
             "-ExecutionPolicy", "Bypass", "-EncodedCommand", encoded]
 
 
-def speak_text(text):
-    """用 Windows 自带语音说一句话。失败时静默（没装中文语音 /
-    语音不可用都不弹窗、不影响识别）。非 Windows 下什么都不做。
-    说话本身在调用方开的后台线程里跑，不会卡界面。"""
+def get_installed_voices():
+    """返回 ([(语音名, 语言)], 错误信息)。非 Windows 返回 ([], '非 Windows 系统')。"""
     if sys.platform != "win32":
-        return
+        return [], "非 Windows 系统"
+    try:
+        kwargs = {"stdout": subprocess.PIPE, "stderr": subprocess.PIPE,
+                  "timeout": 30, "text": True, "encoding": "utf-8",
+                  "errors": "replace"}
+        if hasattr(subprocess, "CREATE_NO_WINDOW"):
+            kwargs["creationflags"] = subprocess.CREATE_NO_WINDOW
+        proc = subprocess.run(_powershell_list_voices_command(), **kwargs)
+        voices = []
+        for line in (proc.stdout or "").splitlines():
+            line = line.strip()
+            if " | " in line:
+                name, culture = line.rsplit(" | ", 1)
+                voices.append((name.strip(), culture.strip()))
+        if proc.returncode != 0 and not voices:
+            return [], (proc.stderr or "").strip() or "检测语音失败"
+        return voices, ""
+    except Exception as e:
+        return [], str(e)
+
+
+def _get_zh_voice_name():
+    """返回第一个 zh-CN/zh 语音名；没有返回 ''；用缓存，避免每次播报都检测。"""
+    global _zh_voice_cache
+    if _zh_voice_cache is not None:
+        return _zh_voice_cache
+    voices, _err = get_installed_voices()
+    _zh_voice_cache = ""
+    for name, culture in voices:
+        if culture.lower().startswith("zh"):
+            _zh_voice_cache = name
+            break
+    return _zh_voice_cache
+
+
+def _powershell_speak_command(text, voice_name=None):
+    """把要说的话包成 PowerShell 脚本（Base64 / UTF-16LE 编码），
+    避免引号、中文等特殊字符在命令行里被拆开。
+    有中文语音名时明确 SelectVoice，避免英文语音读中文直接静默。"""
+    parts = [
+        "Add-Type -AssemblyName System.Speech; ",
+        "$s = New-Object System.Speech.Synthesis.SpeechSynthesizer; ",
+    ]
+    if voice_name:
+        safe_name = str(voice_name).replace("'", "")
+        parts.append("$s.SelectVoice('" + safe_name + "'); ")
+    parts.append("try { $s.Speak('" + text.replace("'", "''") + "') } "
+                 "finally { $s.Dispose() }")
+    encoded = base64.b64encode("".join(parts).encode("utf-16-le")).decode("ascii")
+    return ["powershell", "-NoProfile", "-NonInteractive",
+            "-ExecutionPolicy", "Bypass", "-EncodedCommand", encoded]
+
+
+def speak_text(text):
+    """用 Windows 自带语音说一句话。返回 (成功与否, 错误信息)。
+    没中文语音时返回 (False, VOICE_NO_ZH_MSG)，不再静默失败。
+    非 Windows 返回 (False, '非 Windows 系统')。说话本身在调用方开的
+    后台线程里跑，不会卡界面。"""
+    if sys.platform != "win32":
+        return False, "非 Windows 系统"
     text = (text or "").strip()
     if not text:
-        return
+        return False, "播报内容为空"
+    zh_name = _get_zh_voice_name()
+    if not zh_name:
+        return False, VOICE_NO_ZH_MSG
     try:
         kwargs = {"stdout": subprocess.DEVNULL,
                   "stderr": subprocess.DEVNULL, "timeout": 30}
         if hasattr(subprocess, "CREATE_NO_WINDOW"):
             kwargs["creationflags"] = subprocess.CREATE_NO_WINDOW
-        subprocess.run(_powershell_speak_command(text), **kwargs)
-    except Exception:
-        pass
+        subprocess.run(_powershell_speak_command(text, zh_name), **kwargs)
+        return True, ""
+    except Exception as e:
+        return False, str(e)
 
 
-def speak_text_async(text):
-    threading.Thread(target=speak_text, args=(text,), daemon=True).start()
+def speak_text_async(text, on_error=None):
+    """后台线程播报；失败时（若给了 on_error）把错误信息传给回调。
+    兼容旧调用：被 monkeypatch 成 lambda text: ... 的 speak_text
+    返回 None 时当作成功，不触发 on_error。"""
+    def _run():
+        try:
+            result = speak_text(text)
+        except Exception as e:
+            result = (False, str(e))
+        if isinstance(result, tuple):
+            ok, err = result
+        else:
+            ok, err = True, ""
+        if not ok and on_error is not None:
+            try:
+                on_error(err or "语音播报失败")
+            except Exception:
+                pass
+    threading.Thread(target=_run, daemon=True).start()
 
 
 
@@ -375,8 +461,12 @@ class App(tk.Tk):
         self.last_log_signature = None
         # 扫码枪自动清空：出结论后，等下一枪的第一个字符再清空旧文本
         self.awaiting_new_scan = False
+        # 扫码枪时间间隔兜底：上次按键时间（毫秒）与上一次按键间隔（毫秒）
+        self._last_compare_key_ms = None
+        self._prev_key_interval_ms = None
         # 语音播报防刷屏：只在结论变化时说一次
         self.last_spoken_verdict = None
+        self._voice_no_zh_warned = False
         self._prev_compare_text = None
         try:
             self.log_store.cleanup(int(self.cfg.get("retention_days", 90)))
@@ -393,12 +483,21 @@ class App(tk.Tk):
         top = ttk.Frame(self)
         top.pack(fill=tk.BOTH, expand=True, padx=10, pady=10)
 
-        self.preview_label = ttk.Label(top, text="摄像头未开启",
+        # 1.3 可拖动分隔线：上 = 摄像头预览，下 = 对比/按钮/结果区
+        # 用 tk.PanedWindow（ttk 版不支持 minsize）：分隔条宽 6px，可拖动
+        self.paned = tk.PanedWindow(top, orient=tk.VERTICAL,
+                                    sashwidth=6, sashrelief=tk.RAISED)
+        self.paned.pack(fill=tk.BOTH, expand=True)
+
+        preview_frame = ttk.Frame(self.paned)
+        self.preview_label = ttk.Label(preview_frame, text="摄像头未开启",
                                        anchor=tk.CENTER, background="black",
                                        foreground="white")
         self.preview_label.pack(fill=tk.BOTH, expand=True)
 
-        cmp = ttk.Frame(top)
+        lower = ttk.Frame(self.paned)
+
+        cmp = ttk.Frame(lower)
         cmp.pack(fill=tk.X, pady=(8, 0))
         ttk.Label(cmp, text="对比文本：").pack(side=tk.LEFT)
         self.et_compare = ttk.Entry(cmp)
@@ -407,7 +506,7 @@ class App(tk.Tk):
         self.et_compare.bind("<KeyRelease>", self._on_compare_changed)
         ttk.Button(cmp, text="清除", command=self._clear_compare).pack(side=tk.LEFT)
 
-        checks = ttk.Frame(top)
+        checks = ttk.Frame(lower)
         checks.pack(fill=tk.X, pady=(4, 0))
         self.var_case = tk.BooleanVar()
         self.var_ignore = tk.BooleanVar()
@@ -420,7 +519,7 @@ class App(tk.Tk):
             ttk.Checkbutton(checks, text=text, variable=var,
                             command=self._on_compare_changed).pack(side=tk.LEFT, padx=(0, 12))
 
-        checks2 = ttk.Frame(top)
+        checks2 = ttk.Frame(lower)
         checks2.pack(fill=tk.X, pady=(2, 0))
         self.var_scanner = tk.BooleanVar()
         self.var_voice = tk.BooleanVar()
@@ -429,10 +528,10 @@ class App(tk.Tk):
         ttk.Checkbutton(checks2, text="语音播报", variable=self.var_voice,
                         command=self._on_compare_changed).pack(side=tk.LEFT, padx=(0, 12))
 
-        self.verdict = tk.Label(top, text="", font=("", 13, "bold"), pady=6)
+        self.verdict = tk.Label(lower, text="", font=("", 13, "bold"), pady=6)
         self.verdict.pack(fill=tk.X, pady=(4, 0))
 
-        btns = ttk.Frame(top)
+        btns = ttk.Frame(lower)
         btns.pack(fill=tk.X, pady=(8, 0))
         self.btn_live = ttk.Button(btns, text="开始实时识别", command=self._toggle_live)
         self.btn_live.pack(side=tk.LEFT, fill=tk.X, expand=True, padx=(0, 4))
@@ -447,14 +546,50 @@ class App(tk.Tk):
         ttk.Button(btns, text="历史记录", command=self._open_history).pack(
             side=tk.LEFT, fill=tk.X, expand=True, padx=(4, 0))
 
-        self.tv_result = scrolledtext.ScrolledText(top, height=14, font=("", 11))
+        self.tv_result = scrolledtext.ScrolledText(lower, height=14, font=("", 11))
         self.tv_result.pack(fill=tk.BOTH, expand=True, pady=(8, 0))
         self.tv_result.insert(tk.END,
             "点“开始实时识别”用摄像头对准标签，或点“拍照识别” / “打开图片”。")
         self.tv_result.config(state=tk.DISABLED)
 
+        self.paned.add(preview_frame, minsize=200, stretch="always")
+        self.paned.add(lower, minsize=150, stretch="always")
+        self.paned.bind("<ButtonRelease-1>",
+                        lambda e: self._save_sash_position())
+        self.after(150, self._restore_sash_position)
+
         self.status = ttk.Label(self, text="就绪", anchor=tk.W)
         self.status.pack(fill=tk.X, padx=10, pady=(0, 6))
+
+    def _restore_sash_position(self):
+        """恢复分隔线位置（config.json 的 preview_height）。
+        tk.PanedWindow 用 sash_place(0, x, y)，竖向取 y。"""
+        try:
+            pos = int(self.cfg.get("preview_height", 320))
+        except Exception:
+            return
+        try:
+            if 200 <= pos <= 600:
+                self.paned.sash_place(0, 0, pos)
+        except Exception:
+            pass
+
+    def _save_sash_position(self):
+        try:
+            coord = self.paned.sash_coord(0)
+            pos = coord[1]  # 竖向分隔线取 y
+        except Exception:
+            return
+        if isinstance(pos, int) and pos > 0:
+            self.cfg["preview_height"] = pos
+            save_config(self.cfg)
+
+    def _focus_compare(self):
+        """把光标放回对比文本框，让下一枪扫码落在该框里。"""
+        try:
+            self.et_compare.focus_set()
+        except Exception:
+            pass
 
     def _restore_compare_ui(self):
         self.et_compare.insert(0, self.cfg.get("compare_text", ""))
@@ -467,20 +602,45 @@ class App(tk.Tk):
         self._prev_compare_text = self.et_compare.get()
 
     def _on_compare_keypress(self, event):
-        """扫码枪自动清空：出结论后，下一枪的第一个字符先清空旧文本
-        再正常输入。Enter 是扫码枪的结束符，不触发清空（结论要留着）；
-        方向键、Shift/Ctrl 等不输入的键也不触发。"""
-        if not self.awaiting_new_scan:
+        """扫码枪自动清空（1.3 修）：
+        a) 回车 = 一枪结束，武装等待下一枪（不清空，结论留着）；
+        b) 下一枪首个可打印字符 / BackSpace / Delete 到达时，先清空旧文本
+           再正常输入；
+        c) 没回车后缀的枪兜底：上一串按键是快速连发（间隔 <120ms）且
+           停了 >800ms 后再有按键，也当作新的一枪，先清空。
+        方向键、Shift/Ctrl 等不输入的键、Ctrl 快捷键都不触发。"""
+        now_ms = time.time() * 1000
+        if event.keysym in ("Return", "KP_Enter"):
+            # 一枪结束：武装，文本和结论都留着
+            if self.cfg.get("scanner_auto_clear", True) and self.et_compare.get():
+                self.awaiting_new_scan = True
+            self._prev_key_interval_ms = (
+                None if self._last_compare_key_ms is None
+                else now_ms - self._last_compare_key_ms)
+            self._last_compare_key_ms = now_ms
             return
-        if not self.cfg.get("scanner_auto_clear", True):
-            return
-        if event.keysym in ("Return", "KP_Enter", "Tab", "ISO_Left_Tab"):
+        if event.keysym in ("Tab", "ISO_Left_Tab"):
             return
         if event.state & 0x4:  # Ctrl 按住：复制/粘贴等快捷键，不清空
             return
         is_text_key = bool(event.char and event.char.isprintable())
         is_delete_key = event.keysym in ("BackSpace", "Delete")
         if not (is_text_key or is_delete_key):
+            return
+        gap_ms = (None if self._last_compare_key_ms is None
+                  else now_ms - self._last_compare_key_ms)
+        fast_burst = (self._prev_key_interval_ms is not None
+                      and self._prev_key_interval_ms < 120)
+        should_clear = False
+        if self.cfg.get("scanner_auto_clear", True) and self.et_compare.get():
+            if self.awaiting_new_scan:
+                should_clear = True
+            elif gap_ms is not None and gap_ms > 800 and fast_burst:
+                should_clear = True
+        # 更新按键时间，供下一次判断间隔
+        self._prev_key_interval_ms = gap_ms
+        self._last_compare_key_ms = now_ms
+        if not should_clear:
             return
         self.et_compare.delete(0, tk.END)
         self.verdict.config(text="", background=self.cget("background"))
@@ -507,6 +667,8 @@ class App(tk.Tk):
         self.et_compare.delete(0, tk.END)
         self.verdict.config(text="", background=self.cget("background"))
         self.awaiting_new_scan = False
+        self._last_compare_key_ms = None
+        self._prev_key_interval_ms = None
         self.last_spoken_verdict = None
         self._on_compare_changed()
 
@@ -579,6 +741,7 @@ class App(tk.Tk):
             self.live_on = False
             self.btn_live.config(text="开始实时识别")
             self._set_status("已停止实时识别")
+            self._focus_compare()
         else:
             if not self._open_camera():
                 messagebox.showerror("摄像头", "打不开摄像头：请确认电脑已接摄像头，"
@@ -587,6 +750,7 @@ class App(tk.Tk):
             self.live_on = True
             self.btn_live.config(text="停止识别")
             self._set_status("实时识别中，把标签对准画面……")
+            self._focus_compare()
 
     def _switch_camera(self):
         self.live_on = False
@@ -598,6 +762,7 @@ class App(tk.Tk):
         else:
             self.preview_label.config(image="", text="摄像头未开启")
             messagebox.showerror("摄像头", "打不开摄像头。")
+        self._focus_compare()
 
     def _take_photo(self):
         if self.cap is None or not self.cap.isOpened():
@@ -617,6 +782,7 @@ class App(tk.Tk):
         self.btn_live.config(text="开始实时识别")
         self.last_spoken_verdict = None
         self._run_ocr_async(frame.copy(), "拍照识别")
+        self._focus_compare()
 
     def _open_image(self):
         path = filedialog.askopenfilename(
@@ -633,6 +799,7 @@ class App(tk.Tk):
         self.btn_live.config(text="开始实时识别")
         self.last_spoken_verdict = None
         self._run_ocr_async(img, "打开图片")
+        self._focus_compare()
 
     def _run_ocr_async(self, bgr, source):
         if self.ocr_busy:
@@ -709,7 +876,8 @@ class App(tk.Tk):
 
     def _maybe_speak(self, matched, verdict):
         """出结论时播报：默认关闭；实时识别里结论每 700ms 可能重复，
-        只有结论变了才说一次，避免不停重复播报。"""
+        只有结论变了才说一次，避免不停重复播报。
+        播报失败（如没中文语音）时在状态栏提示，没中文语音只弹窗一次。"""
         if not self.cfg.get("voice_enabled", False):
             return
         if verdict == self.last_spoken_verdict:
@@ -717,7 +885,14 @@ class App(tk.Tk):
         self.last_spoken_verdict = verdict
         text = (self.cfg.get("voice_match_text", "包含") if matched
                 else self.cfg.get("voice_mismatch_text", "不包含"))
-        speak_text_async(text)
+        speak_text_async(text, on_error=lambda err: self.after(
+            0, self._on_voice_error, err))
+
+    def _on_voice_error(self, err):
+        self._set_status(f"语音播报失败：{err}")
+        if err == VOICE_NO_ZH_MSG and not self._voice_no_zh_warned:
+            self._voice_no_zh_warned = True
+            messagebox.showinfo("语音播报", VOICE_NO_ZH_MSG)
 
     def _maybe_log(self, source, full_text, parsed_dict, codes,
                    image_bytes, compare_text, verdict):
@@ -764,6 +939,7 @@ class App(tk.Tk):
         self.closing = True
         self.live_on = False
         self._close_camera()
+        self._save_sash_position()
         save_config(self.cfg)
         self.destroy()
 
@@ -846,16 +1022,46 @@ class SettingsWindow(tk.Toplevel):
         self.et_voice_mismatch.insert(
             0, str(self.cfg.get("voice_mismatch_text", "不包含")))
         self.et_voice_mismatch.pack(side=tk.LEFT)
+        ttk.Button(voice_box, text="检测语音",
+                   command=self._detect_voices).pack(side=tk.LEFT, padx=(8, 2))
         ttk.Button(voice_box, text="试听包含",
-                   command=lambda: speak_text_async(
+                   command=lambda: self._speak_test(
                        self.et_voice_match.get().strip() or "包含")).pack(
                            side=tk.LEFT, padx=(8, 2))
         ttk.Button(voice_box, text="试听不包含",
-                   command=lambda: speak_text_async(
+                   command=lambda: self._speak_test(
                        self.et_voice_mismatch.get().strip() or "不包含")).pack(
                            side=tk.LEFT, padx=2)
-        ttk.Label(voice_box, text="试听不用先勾选启用；电脑没中文语音时不发声也不报错。").pack(
+        ttk.Label(voice_box, text="试听不用先勾选启用；没中文语音时点“检测语音”查看，"
+                                  "按提示装中文语音包。").pack(
             side=tk.LEFT, padx=6)
+
+    def _speak_test(self, text):
+        """试听：播报失败时弹窗说明原因（不再静默），不影响识别。"""
+        def _on_error(err):
+            self.after(0, lambda: messagebox.showinfo("语音播报", err))
+        speak_text_async(text, on_error=_on_error)
+
+    def _detect_voices(self):
+        """后台检测已安装语音，弹窗列出名称 + 语言，并提示有无中文语音。"""
+        def _run():
+            voices, err = get_installed_voices()
+            self.after(0, lambda: self._show_voices(voices, err))
+        threading.Thread(target=_run, daemon=True).start()
+
+    def _show_voices(self, voices, err):
+        if err:
+            messagebox.showinfo("检测语音", f"检测语音失败：{err}")
+            return
+        if not voices:
+            messagebox.showinfo("检测语音", "没有检测到已安装的语音。\n" + VOICE_NO_ZH_MSG)
+            return
+        lines = [f"{name} | {culture}" for name, culture in voices]
+        has_zh = any(culture.lower().startswith("zh") for _, culture in voices)
+        msg = "已安装语音：\n" + "\n".join(lines) + "\n\n"
+        msg += ("已找到中文语音，试听 / 播报可用。"
+                if has_zh else "未找到中文语音（zh-CN）。\n" + VOICE_NO_ZH_MSG)
+        messagebox.showinfo("检测语音", msg)
 
         # 测试区
         test_box = ttk.LabelFrame(self, text="测试：贴一段识别文字，点测试看解析结果")
