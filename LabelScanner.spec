@@ -10,7 +10,7 @@ a = Analysis(
     ["labelscanner.py"],
     pathex=[],
     binaries=onnx_binaries + rapid_binaries,
-    datas=[("models", "models")] + onnx_datas + rapid_datas,
+    datas=[("models", "models"), ("sounds", "sounds")] + onnx_datas + rapid_datas,
     hiddenimports=["rapidocr_onnxruntime", "onnxruntime", "zxingcpp",
                    "cv2", "PIL", "numpy"] + onnx_hidden + rapid_hidden,
     hookspath=[],
