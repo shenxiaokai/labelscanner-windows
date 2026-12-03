@@ -28,7 +28,7 @@ import numpy as np
 from PIL import Image, ImageTk
 
 APP_NAME = "LabelScanner"
-VERSION = "1.0"
+VERSION = "1.1"
 
 
 # ---------------- 配置：存在用户目录，重启软件还在 ----------------
@@ -65,6 +65,7 @@ def load_config():
         "case_sensitive": False,
         "ignore_space_hyphen": True,
         "only_parsed": False,
+        "rotate_180": False,
         "camera_index": 0,
         "logging_enabled": True,
         "retention_days": 90,
@@ -178,7 +179,12 @@ def scan_barcodes(bgr):
         return []
 
 
-
+def maybe_rotate_180(bgr, cfg):
+    """外接摄像头倒装时画面上下颠倒：勾选“画面旋转180°”后，
+    预览和送 OCR 的图都转 180°（不是左右镜像）。"""
+    if cfg.get("rotate_180", False):
+        return cv2.rotate(bgr, cv2.ROTATE_180)
+    return bgr
 
 
 # ---------------- 日志记录：每天一个 CSV + 每条一张图 ----------------
@@ -350,9 +356,11 @@ class App(tk.Tk):
         self.var_case = tk.BooleanVar()
         self.var_ignore = tk.BooleanVar()
         self.var_only = tk.BooleanVar()
+        self.var_rotate = tk.BooleanVar()
         for text, var in (("区分大小写", self.var_case),
                           ("忽略空格和横杠", self.var_ignore),
-                          ("仅比对解析字段", self.var_only)):
+                          ("仅比对解析字段", self.var_only),
+                          ("画面旋转180°", self.var_rotate)):
             ttk.Checkbutton(checks, text=text, variable=var,
                             command=self._on_compare_changed).pack(side=tk.LEFT, padx=(0, 12))
 
@@ -388,12 +396,14 @@ class App(tk.Tk):
         self.var_case.set(bool(self.cfg.get("case_sensitive", False)))
         self.var_ignore.set(bool(self.cfg.get("ignore_space_hyphen", True)))
         self.var_only.set(bool(self.cfg.get("only_parsed", False)))
+        self.var_rotate.set(bool(self.cfg.get("rotate_180", False)))
 
     def _on_compare_changed(self, *args):
         self.cfg["compare_text"] = self.et_compare.get()
         self.cfg["case_sensitive"] = self.var_case.get()
         self.cfg["ignore_space_hyphen"] = self.var_ignore.get()
         self.cfg["only_parsed"] = self.var_only.get()
+        self.cfg["rotate_180"] = self.var_rotate.get()
         save_config(self.cfg)
 
     def _clear_compare(self):
@@ -443,6 +453,7 @@ class App(tk.Tk):
         if self.cap is not None and self.cap.isOpened():
             ok, frame = self.cap.read()
             if ok and frame is not None:
+                frame = maybe_rotate_180(frame, self.cfg)
                 self.last_frame = frame
                 self._show_frame(frame)
                 if self.live_on:
@@ -517,6 +528,7 @@ class App(tk.Tk):
         if img is None:
             messagebox.showerror("打开图片", "图片读取失败。")
             return
+        img = maybe_rotate_180(img, self.cfg)
         self.live_on = False
         self.btn_live.config(text="开始实时识别")
         self._run_ocr_async(img, "打开图片")
@@ -937,6 +949,7 @@ def main():
         if img is None:
             print("读图失败：", sys.argv[2])
             sys.exit(1)
+        img = maybe_rotate_180(img, load_config())
         full_text = ocr_image(img)
         codes = scan_barcodes(img)
         print(parse_text(full_text, load_config()["rules"]))

@@ -15,6 +15,7 @@
 下载 Releases 里的 `LabelScanner.exe`，双击即用，无需安装 Python。
 首次打开会稍慢（解包中英文 OCR 模型），之后正常。
 解析规则和对比文本存在 `%APPDATA%\LabelScanner\config.json`，重装软件还在。
+外接摄像头倒装、画面上下颠倒时，勾选主界面“画面旋转180°”（实时预览、拍照、打开图片都生效，设置保存在 config.json，重启还在）。
 
 ## 本地运行（开发）
 
