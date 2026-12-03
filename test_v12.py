@@ -1,6 +1,7 @@
 # -*- coding: utf-8 -*-
-"""v1.2 测试：扫码枪自动清空 + 语音播报（xvfb 下跑，不打开摄像头）。"""
-import base64
+"""v1.2 测试：扫码枪自动清空 + 语音播报（xvfb 下跑，不打开摄像头）。
+注：v1.4 起语音改为预录音（[包含] 读“正确”、[不包含] 读“不正确”，
+内容固定不可改），本文件的语音断言已按 v1.4 更新。"""
 import os
 import sys
 import tempfile
@@ -17,26 +18,30 @@ mb.showinfo = lambda *a, **k: None
 mb.showerror = lambda *a, **k: None
 
 import labelscanner
-from labelscanner import App, load_config, speak_text
+from labelscanner import App, load_config, voice_sound_path, play_sound_file
+import wave
 
 # 1) 默认配置
 cfg = load_config()
 assert cfg["scanner_auto_clear"] is True, cfg
 assert cfg["voice_enabled"] is False, cfg
-assert cfg["voice_match_text"] == "包含", cfg
-assert cfg["voice_mismatch_text"] == "不包含", cfg
-print("默认配置 OK：扫码枪自动清空默认开，语音默认关")
+assert "voice_match_text" not in cfg, "v1.4 起不应再有自定义播报文本"
+assert "voice_mismatch_text" not in cfg, cfg
+print("默认配置 OK：扫码枪自动清空默认开，语音默认关，无自定义播报文本")
 
-# 2) speak_text 在非 Windows 下静默返回，不报错
-speak_text("包含")
-print("speak_text 非 Windows 静默返回 OK")
+# 2) 预录音文件存在且是合法 WAV：[包含]->正确，[不包含]->不正确
+for matched, word in ((True, "correct"), (False, "incorrect")):
+    p = voice_sound_path(matched)
+    assert p.endswith(word + ".wav"), p
+    assert os.path.exists(p), f"预录音缺失：{p}"
+    w = wave.open(p)
+    assert w.getnchannels() == 1 and w.getframerate() == 16000, w.getparams()
+    assert w.getnframes() > 0, "预录音不应为空"
+print("预录音文件 OK：correct.wav / incorrect.wav，16kHz 单声道")
 
-# 3) PowerShell 命令可解码回原文（含单引号也不炸）
-cmd = labelscanner._powershell_speak_command("对上了，别'慌")
-assert cmd[0] == "powershell" and "-EncodedCommand" in cmd, cmd
-decoded = base64.b64decode(cmd[-1]).decode("utf-16-le")
-assert "对上了，别''慌" in decoded, decoded
-print("PowerShell 播报命令编码 OK")
+# 3) play_sound_file 在非 Windows 下返回 False，不报错
+assert play_sound_file(voice_sound_path(True)) is False
+print("play_sound_file 非 Windows 返回 False OK")
 
 app = App()
 app.update_idletasks()
@@ -49,8 +54,9 @@ assert app.var_rotate.get() is False
 print("主界面勾选 OK：扫码枪自动清空开 / 语音播报关")
 
 # 5) 语音关闭时出结论不播报；开启后播一次，重复结论不重复播
+#    （v1.4：播的是预录音文件，[包含]->correct.wav，[不包含]->incorrect.wav）
 spoken = []
-labelscanner.speak_text = lambda text: spoken.append(text)
+labelscanner.play_sound_file = lambda path: spoken.append(path) or True
 
 app.et_compare.delete(0, "end")
 app.et_compare.insert(0, "3122868157")
@@ -67,13 +73,13 @@ app._on_compare_changed()
 app.last_spoken_verdict = None
 app._show_result("Lot 3122868157", "", "x", {}, [], b"", "拍照识别")
 time.sleep(0.3)
-assert spoken == ["包含"], f"应播报一次‘包含’：{spoken}"
+assert len(spoken) == 1 and spoken[0].endswith("correct.wav"), f"应播一次 correct.wav：{spoken}"
 app._show_result("Lot 3122868157", "", "x", {}, [], b"", "实时识别")
 time.sleep(0.3)
-assert spoken == ["包含"], f"重复结论不应重复播报：{spoken}"
+assert len(spoken) == 1, f"重复结论不应重复播报：{spoken}"
 app._show_result("Lot 9999999", "", "x", {}, [], b"", "拍照识别")
 time.sleep(0.3)
-assert spoken == ["包含", "不包含"], f"结论变了应播报‘不包含’：{spoken}"
+assert len(spoken) == 2 and spoken[1].endswith("incorrect.wav"), f"结论变了应播 incorrect.wav：{spoken}"
 print("语音播报 + 防刷屏 OK")
 
 # 6) 扫码枪自动清空：出结论后，下一枪首字符先清空旧文本
@@ -114,7 +120,8 @@ app._on_compare_keypress(FakeEvent("9", "9"))
 assert app.et_compare.get() == "3122868157", "关闭自动清空后不应清空"
 print("关闭自动清空后不清空 OK")
 
-# 8) 设置页：语音开关 + 两句播报内容可改可保存，试听按钮存在
+# 8) 设置页：语音只有开关（v1.4 起无自定义文本、无试听/检测按钮），
+#    保存后主界面语音勾选同步
 app._open_settings()
 app.update_idletasks()
 app.update()
@@ -122,21 +129,18 @@ settings = [w for w in app.winfo_children()
             if w.__class__.__name__ == "SettingsWindow"]
 assert settings, "设置窗口没打开"
 win = settings[0]
-assert win.et_voice_match.get() == "包含", win.et_voice_match.get()
-assert win.et_voice_mismatch.get() == "不包含", win.et_voice_mismatch.get()
+assert not hasattr(win, "et_voice_match"), "v1.4 起设置页不应再有播报文本输入框"
+assert not hasattr(win, "et_voice_mismatch"), "v1.4 起设置页不应再有播报文本输入框"
+assert not hasattr(win, "_detect_voices"), "v1.4 起不应再有检测语音"
+assert not hasattr(win, "_speak_test"), "v1.4 起不应再有试听"
 win.var_voice.set(True)
-win.et_voice_match.delete(0, "end")
-win.et_voice_match.insert(0, "对上了")
-win.et_voice_mismatch.delete(0, "end")
-win.et_voice_mismatch.insert(0, "对不上")
 win._save()
 app.update_idletasks()
 app.update()
-assert app.cfg["voice_match_text"] == "对上了", app.cfg
-assert app.cfg["voice_mismatch_text"] == "对不上", app.cfg
 assert app.cfg["voice_enabled"] is True, app.cfg
 assert app.var_voice.get() is True, "设置页保存后主界面语音勾选应同步"
-print("设置页语音内容保存 + 同步 OK")
+assert "voice_match_text" not in app.cfg, "保存后不应再写回自定义播报文本"
+print("设置页语音开关保存 + 同步 OK")
 
 # 9) 手动“清除”按钮仍可用，且重置等待扫描状态
 app.et_compare.delete(0, "end")
