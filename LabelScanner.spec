@@ -1,6 +1,21 @@
 # -*- mode: python ; coding: utf-8 -*-
 """PyInstaller 打包配置：单文件 .exe，无控制台窗口。"""
 
+import base64
+import os
+
+# v1.4 预录音：sounds/*.wav 以 base64 文本形式提交到仓库（GitHub 连接器
+# 无法直接推送二进制文件），打包前在这里还原为真正的 WAV 再交给
+# PyInstaller；本地已有真实 WAV 时跳过。重新生成真实 WAV：
+# python scripts/generate_voice_wavs.py（见 sounds/SOURCES.md）。
+for _wav_name in ("correct.wav", "incorrect.wav"):
+    _wav_path = os.path.join("sounds", _wav_name)
+    with open(_wav_path, "rb") as _f:
+        _wav_data = _f.read()
+    if not _wav_data.startswith(b"RIFF"):
+        with open(_wav_path, "wb") as _f:
+            _f.write(base64.b64decode(_wav_data))
+
 from PyInstaller.utils.hooks import collect_all
 
 onnx_datas, onnx_binaries, onnx_hidden = collect_all("onnxruntime")

@@ -21,6 +21,9 @@
   WAV 文件。改播报文本 = 重新生成这两个文件并替换，不能在设置里改。
 - 不要把 Sherpa-ONNX 模型（约 75MB + 声码器 52MB）打进 exe：v1.4 只打包这两个
   WAV，exe 体积几乎不变。
-- 这两个 WAV 是二进制文件，不进 Git 仓库：GitHub Actions 在每次构建时用
-  `scripts/generate_voice_wavs.py` 重新生成（模型与上面一致），再由
-  PyInstaller 打进 exe。本地开发用的就是这里的两个文件。
+- 这两个 WAV 是二进制文件，GitHub 连接器无法直接推送二进制，所以仓库里
+  存的是它们的 base64 文本；`LabelScanner.spec` 在打包前先把它们还原为
+  真正的 WAV 再打进 exe（本地已有真实 WAV 时跳过还原）。想重新生成请用
+  `scripts/generate_voice_wavs.py`（模型与上面一致），不要把 Sherpa-ONNX
+  模型（约 75MB + 声码器 52MB）打进 exe：v1.4 只打包这两个 WAV，
+  exe 体积几乎不变。
