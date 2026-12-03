@@ -13,14 +13,13 @@ LabelScanner Windows 版 v1.0
   9) 扫码枪自动清空（1.3版修）：扫完一枪（回车结束）即武装，下一枪首字符
      先清空；没回车后缀的枪用 800ms 间隔兜底；点拍照/实时后光标自动回
      对比文本框
-  10) 语音播报（1.3版修）：播报前检测中文语音，明确选 zh-CN 语音读；
-      没装中文语音时不再静默，在状态栏提示并弹窗一次，设置页可“检测语音”
+  10) 语音播报（1.4版）：预录音，[包含] 读“正确”、[不包含] 读“不正确”，
+      内容固定不可改；运行时只放 WAV，不调 TTS、不联网、不需要系统中文语音
 
 技术栈：Tkinter + OpenCV（摄像头）+ RapidOCR（中英文 OCR）+ zxing-cpp（条码）
 打包：PyInstaller 单文件 .exe，双击即用，无需安装 Python。
 """
 
-import base64
 import json
 import os
 import queue
@@ -37,7 +36,7 @@ import numpy as np
 from PIL import Image, ImageTk
 
 APP_NAME = "LabelScanner"
-VERSION = "1.3"
+VERSION = "1.4"
 
 
 # ---------------- 配置：存在用户目录，重启软件还在 ----------------
@@ -77,8 +76,6 @@ def load_config():
         "rotate_180": False,
         "scanner_auto_clear": True,
         "voice_enabled": False,
-        "voice_match_text": "包含",
-        "voice_mismatch_text": "不包含",
         "camera_index": 0,
         "preview_height": 320,
         "logging_enabled": True,
@@ -89,6 +86,10 @@ def load_config():
             saved = json.load(f)
         if isinstance(saved, dict):
             cfg.update(saved)
+        # v1.4 起播报内容固定为预录音，不可自定义：旧配置里的自定义文本
+        # 直接丢弃（加载不报错），不再写回。
+        cfg.pop("voice_match_text", None)
+        cfg.pop("voice_mismatch_text", None)
         rules = []
         for r in cfg.get("rules") or []:
             name = str(r.get("name", "")).strip()
@@ -201,126 +202,63 @@ def maybe_rotate_180(bgr, cfg):
     return bgr
 
 
-# ---------------- 语音播报：Windows 自带 System.Speech，无新增依赖 ----------------
+# ---------------- 语音播报：预录音（离线，无需系统中文语音） ----------------
+# v1.4：播报内容固定为两句预录音，不可自定义——
+#   [包含] 读“正确”（sounds/correct.wav），[不包含] 读“不正确”
+#   （sounds/incorrect.wav）。
+# 两段音频在构建时用 Sherpa-ONNX 2.0.3 + Matcha 中文 Baker 模型离线合成
+# （见 sounds/SOURCES.md），运行时只播放 WAV 文件：不调任何 TTS 引擎、
+# 不联网、不需要系统中文语音。公司电脑装不上中文语音包（WSUS 0x800f0954）
+# 也不影响播报；Microsoft Speech Platform 的慧慧语音装的是另一套接口，
+# 系统自带语音看不到它，所以也不用它。
 
-VOICE_NO_ZH_MSG = ("未安装中文语音：电脑上只有英文语音，请到 设置 → 时间和语言 → "
-                    "语言和区域 → 中文 → 语言选项 → 语音 下载中文语音包后再试听")
-
-_zh_voice_cache = None  # None=未检测；""=已检测，无中文语音；否则为中文语音名
-
-
-def _powershell_list_voices_command():
-    script = (
-        "Add-Type -AssemblyName System.Speech; "
-        "$s = New-Object System.Speech.Synthesis.SpeechSynthesizer; "
-        "$s.GetInstalledVoices() | ForEach-Object { "
-        "$_.VoiceInfo.Name + ' | ' + $_.VoiceInfo.Culture }"
-    )
-    encoded = base64.b64encode(script.encode("utf-16-le")).decode("ascii")
-    return ["powershell", "-NoProfile", "-NonInteractive",
-            "-ExecutionPolicy", "Bypass", "-EncodedCommand", encoded]
+VOICE_SOUNDS = {"correct": "correct.wav", "incorrect": "incorrect.wav"}
 
 
-def get_installed_voices():
-    """返回 ([(语音名, 语言)], 错误信息)。非 Windows 返回 ([], '非 Windows 系统')。"""
+def resource_path(relative):
+    """打包后（PyInstaller 单文件）资源在 sys._MEIPASS 里，开发时在源码目录。"""
+    base = getattr(sys, "_MEIPASS", os.path.dirname(os.path.abspath(__file__)))
+    return os.path.join(base, relative)
+
+
+def voice_sound_path(matched):
+    """[包含] -> correct.wav，[不包含] -> incorrect.wav 的完整路径。"""
+    name = VOICE_SOUNDS["correct" if matched else "incorrect"]
+    return resource_path(os.path.join("sounds", name))
+
+
+def play_sound_file(path):
+    """播放一个 WAV 文件。Windows 用 winsound（标准库，异步播放）；
+    非 Windows 返回 False（开发/测试环境不播报）。
+    播放失败返回 False，不抛异常、不弹窗。"""
     if sys.platform != "win32":
-        return [], "非 Windows 系统"
+        return False
     try:
-        kwargs = {"stdout": subprocess.PIPE, "stderr": subprocess.PIPE,
-                  "timeout": 30, "text": True, "encoding": "utf-8",
-                  "errors": "replace"}
-        if hasattr(subprocess, "CREATE_NO_WINDOW"):
-            kwargs["creationflags"] = subprocess.CREATE_NO_WINDOW
-        proc = subprocess.run(_powershell_list_voices_command(), **kwargs)
-        voices = []
-        for line in (proc.stdout or "").splitlines():
-            line = line.strip()
-            if " | " in line:
-                name, culture = line.rsplit(" | ", 1)
-                voices.append((name.strip(), culture.strip()))
-        if proc.returncode != 0 and not voices:
-            return [], (proc.stderr or "").strip() or "检测语音失败"
-        return voices, ""
-    except Exception as e:
-        return [], str(e)
+        import winsound
+        winsound.PlaySound(path, winsound.SND_FILENAME | winsound.SND_ASYNC)
+        return True
+    except Exception:
+        return False
 
 
-def _get_zh_voice_name():
-    """返回第一个 zh-CN/zh 语音名；没有返回 ''；用缓存，避免每次播报都检测。"""
-    global _zh_voice_cache
-    if _zh_voice_cache is not None:
-        return _zh_voice_cache
-    voices, _err = get_installed_voices()
-    _zh_voice_cache = ""
-    for name, culture in voices:
-        if culture.lower().startswith("zh"):
-            _zh_voice_cache = name
-            break
-    return _zh_voice_cache
-
-
-def _powershell_speak_command(text, voice_name=None):
-    """把要说的话包成 PowerShell 脚本（Base64 / UTF-16LE 编码），
-    避免引号、中文等特殊字符在命令行里被拆开。
-    有中文语音名时明确 SelectVoice，避免英文语音读中文直接静默。"""
-    parts = [
-        "Add-Type -AssemblyName System.Speech; ",
-        "$s = New-Object System.Speech.Synthesis.SpeechSynthesizer; ",
-    ]
-    if voice_name:
-        safe_name = str(voice_name).replace("'", "")
-        parts.append("$s.SelectVoice('" + safe_name + "'); ")
-    parts.append("try { $s.Speak('" + text.replace("'", "''") + "') } "
-                 "finally { $s.Dispose() }")
-    encoded = base64.b64encode("".join(parts).encode("utf-16-le")).decode("ascii")
-    return ["powershell", "-NoProfile", "-NonInteractive",
-            "-ExecutionPolicy", "Bypass", "-EncodedCommand", encoded]
-
-
-def speak_text(text):
-    """用 Windows 自带语音说一句话。返回 (成功与否, 错误信息)。
-    没中文语音时返回 (False, VOICE_NO_ZH_MSG)，不再静默失败。
-    非 Windows 返回 (False, '非 Windows 系统')。说话本身在调用方开的
-    后台线程里跑，不会卡界面。"""
-    if sys.platform != "win32":
-        return False, "非 Windows 系统"
-    text = (text or "").strip()
-    if not text:
-        return False, "播报内容为空"
-    zh_name = _get_zh_voice_name()
-    if not zh_name:
-        return False, VOICE_NO_ZH_MSG
-    try:
-        kwargs = {"stdout": subprocess.DEVNULL,
-                  "stderr": subprocess.DEVNULL, "timeout": 30}
-        if hasattr(subprocess, "CREATE_NO_WINDOW"):
-            kwargs["creationflags"] = subprocess.CREATE_NO_WINDOW
-        subprocess.run(_powershell_speak_command(text, zh_name), **kwargs)
-        return True, ""
-    except Exception as e:
-        return False, str(e)
-
-
-def speak_text_async(text, on_error=None):
-    """后台线程播报；失败时（若给了 on_error）把错误信息传给回调。
-    兼容旧调用：被 monkeypatch 成 lambda text: ... 的 speak_text
-    返回 None 时当作成功，不触发 on_error。"""
+def play_verdict_sound(matched, on_error=None):
+    """后台线程播放结论语音，绝不卡 OCR/界面。
+    音频文件缺失时通过 on_error 回调告知调用方（状态栏提示，不弹窗）。"""
     def _run():
-        try:
-            result = speak_text(text)
-        except Exception as e:
-            result = (False, str(e))
-        if isinstance(result, tuple):
-            ok, err = result
-        else:
-            ok, err = True, ""
-        if not ok and on_error is not None:
+        path = voice_sound_path(matched)
+        if not os.path.exists(path):
+            if on_error is not None:
+                try:
+                    on_error(f"语音文件缺失：{path}")
+                except Exception:
+                    pass
+            return
+        if not play_sound_file(path) and on_error is not None:
             try:
-                on_error(err or "语音播报失败")
+                on_error("语音播放失败")
             except Exception:
                 pass
     threading.Thread(target=_run, daemon=True).start()
-
 
 
 # ---------------- 日志记录：每天一个 CSV + 每条一张图 ----------------
@@ -466,7 +404,6 @@ class App(tk.Tk):
         self._prev_key_interval_ms = None
         # 语音播报防刷屏：只在结论变化时说一次
         self.last_spoken_verdict = None
-        self._voice_no_zh_warned = False
         self._prev_compare_text = None
         try:
             self.log_store.cleanup(int(self.cfg.get("retention_days", 90)))
@@ -876,23 +813,16 @@ class App(tk.Tk):
 
     def _maybe_speak(self, matched, verdict):
         """出结论时播报：默认关闭；实时识别里结论每 700ms 可能重复，
-        只有结论变了才说一次，避免不停重复播报。
-        播报失败（如没中文语音）时在状态栏提示，没中文语音只弹窗一次。"""
+        只有结论变了才放一次，避免不停重复播报。
+        v1.4 起播报是预录音：[包含] 放“正确”，[不包含] 放“不正确”，
+        内容固定、离线播放。播放失败只在状态栏提示，不弹窗、不影响识别。"""
         if not self.cfg.get("voice_enabled", False):
             return
         if verdict == self.last_spoken_verdict:
             return
         self.last_spoken_verdict = verdict
-        text = (self.cfg.get("voice_match_text", "包含") if matched
-                else self.cfg.get("voice_mismatch_text", "不包含"))
-        speak_text_async(text, on_error=lambda err: self.after(
-            0, self._on_voice_error, err))
-
-    def _on_voice_error(self, err):
-        self._set_status(f"语音播报失败：{err}")
-        if err == VOICE_NO_ZH_MSG and not self._voice_no_zh_warned:
-            self._voice_no_zh_warned = True
-            messagebox.showinfo("语音播报", VOICE_NO_ZH_MSG)
+        play_verdict_sound(matched, on_error=lambda err: self.after(
+            0, self._set_status, f"语音播报失败：{err}"))
 
     def _maybe_log(self, source, full_text, parsed_dict, codes,
                    image_bytes, compare_text, verdict):
@@ -1006,62 +936,17 @@ class SettingsWindow(tk.Toplevel):
         ttk.Button(log_box, text="打开日志文件夹",
                    command=self._open_logs_folder).pack(side=tk.RIGHT, padx=6)
 
-        # 语音播报设置
-        voice_box = ttk.LabelFrame(self, text="语音播报（Windows 自带语音，无需联网）")
+        # 语音播报设置（v1.4 起只有开关）：预录音，[包含] 读“正确”，
+        # [不包含] 读“不正确”，内容固定不可改，离线播放，无需中文语音包。
+        voice_box = ttk.LabelFrame(self, text="语音播报（预录音，离线播放）")
         voice_box.pack(fill=tk.X, padx=10, pady=(0, 8))
         self.var_voice = tk.BooleanVar(
             value=bool(self.cfg.get("voice_enabled", False)))
         ttk.Checkbutton(voice_box, text="启用语音播报",
                         variable=self.var_voice).pack(side=tk.LEFT, padx=6, pady=6)
-        ttk.Label(voice_box, text="包含时说：").pack(side=tk.LEFT, padx=(8, 0))
-        self.et_voice_match = ttk.Entry(voice_box, width=12)
-        self.et_voice_match.insert(0, str(self.cfg.get("voice_match_text", "包含")))
-        self.et_voice_match.pack(side=tk.LEFT)
-        ttk.Label(voice_box, text="不包含时说：").pack(side=tk.LEFT, padx=(8, 0))
-        self.et_voice_mismatch = ttk.Entry(voice_box, width=12)
-        self.et_voice_mismatch.insert(
-            0, str(self.cfg.get("voice_mismatch_text", "不包含")))
-        self.et_voice_mismatch.pack(side=tk.LEFT)
-        ttk.Button(voice_box, text="检测语音",
-                   command=self._detect_voices).pack(side=tk.LEFT, padx=(8, 2))
-        ttk.Button(voice_box, text="试听包含",
-                   command=lambda: self._speak_test(
-                       self.et_voice_match.get().strip() or "包含")).pack(
-                           side=tk.LEFT, padx=(8, 2))
-        ttk.Button(voice_box, text="试听不包含",
-                   command=lambda: self._speak_test(
-                       self.et_voice_mismatch.get().strip() or "不包含")).pack(
-                           side=tk.LEFT, padx=2)
-        ttk.Label(voice_box, text="试听不用先勾选启用；没中文语音时点“检测语音”查看，"
-                                  "按提示装中文语音包。").pack(
+        ttk.Label(voice_box, text="包含时读“正确”，不包含时读“不正确”。"
+                                  "无需安装中文语音包，不可自定义内容。").pack(
             side=tk.LEFT, padx=6)
-
-    def _speak_test(self, text):
-        """试听：播报失败时弹窗说明原因（不再静默），不影响识别。"""
-        def _on_error(err):
-            self.after(0, lambda: messagebox.showinfo("语音播报", err))
-        speak_text_async(text, on_error=_on_error)
-
-    def _detect_voices(self):
-        """后台检测已安装语音，弹窗列出名称 + 语言，并提示有无中文语音。"""
-        def _run():
-            voices, err = get_installed_voices()
-            self.after(0, lambda: self._show_voices(voices, err))
-        threading.Thread(target=_run, daemon=True).start()
-
-    def _show_voices(self, voices, err):
-        if err:
-            messagebox.showinfo("检测语音", f"检测语音失败：{err}")
-            return
-        if not voices:
-            messagebox.showinfo("检测语音", "没有检测到已安装的语音。\n" + VOICE_NO_ZH_MSG)
-            return
-        lines = [f"{name} | {culture}" for name, culture in voices]
-        has_zh = any(culture.lower().startswith("zh") for _, culture in voices)
-        msg = "已安装语音：\n" + "\n".join(lines) + "\n\n"
-        msg += ("已找到中文语音，试听 / 播报可用。"
-                if has_zh else "未找到中文语音（zh-CN）。\n" + VOICE_NO_ZH_MSG)
-        messagebox.showinfo("检测语音", msg)
 
         # 测试区
         test_box = ttk.LabelFrame(self, text="测试：贴一段识别文字，点测试看解析结果")
@@ -1150,9 +1035,6 @@ class SettingsWindow(tk.Toplevel):
         self.cfg["logging_enabled"] = self.var_logging.get()
         self.cfg["retention_days"] = retention
         self.cfg["voice_enabled"] = self.var_voice.get()
-        self.cfg["voice_match_text"] = self.et_voice_match.get().strip() or "包含"
-        self.cfg["voice_mismatch_text"] = (
-            self.et_voice_mismatch.get().strip() or "不包含")
         save_config(self.cfg)
         try:
             self.master.log_store.cleanup(retention)
